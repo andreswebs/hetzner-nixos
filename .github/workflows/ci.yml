@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  packer:
+    runs-on: ubuntu-latest
+    env:
+      # validate only needs a non-empty token; nothing here calls the Hetzner API.
+      HCLOUD_TOKEN: validate-only
+      PACKER_GITHUB_API_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-packer@ce93c3c08a6c2ff2275bf4b54ff0d9a75f6c9789 # v3.4.0
+      - run: packer fmt -check -diff .
+      - run: packer init .
+      - run: packer validate .

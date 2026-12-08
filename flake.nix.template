@@ -1,0 +1,16 @@
+{
+  description = "NixOS system for Hetzner Cloud snapshot";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/release-${nixos_version}";
+  };
+
+  outputs = { self, nixpkgs }: {
+    # Named `default` (not the hostname) so the bundled config is self-contained
+    # regardless of the cloud-init-assigned hostname: rebuild with `#default`.
+    nixosConfigurations.default = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [ ./configuration.nix ];
+    };
+  };
+}

@@ -1,0 +1,131 @@
+{ config, lib, pkgs, ... }:
+{
+  system.stateVersion = "${nixos_version}";
+
+  imports = [
+    ./hardware-configuration.nix
+    ./modules/networking.nix
+  ];
+
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+
+  # Keep access tokens out of the Nix store.
+  # "!include" (vs "include") is optional: it silently no-ops
+  # while the file is absent, so this is safe before user-data provisions it.
+  nix.extraOptions = ''
+    !include /etc/nix/access-tokens.conf
+  '';
+
+  boot.loader.grub = {
+    enable = true;
+    device = "/dev/sda";
+    efiSupport = true;
+    efiInstallAsRemovable = true;
+  };
+
+  boot.loader.efi.canTouchEfiVariables = false;
+
+  # A snapshot keeps the partition sizes of the build server, so claim the rest
+  # of the disk when a server is created on a larger one.
+  boot.growPartition = true;
+  fileSystems."/".autoResize = true;
+
+  environment.systemPackages = with pkgs; [
+    bc
+    bzip2
+    cloud-init
+    curl
+    dnsutils
+    file
+    gh
+    git
+    gnupg
+    htop
+    jq
+    less
+    lsof
+    netcat-openbsd
+    openssh
+    psmisc
+    python3
+    ripgrep
+    rsync
+    socat
+    tmux
+    tree
+    unzip
+    vim
+    wget
+    yq-go
+    zip
+  ];
+
+  # Left empty so cloud-init names the fresh VM after the Hetzner server
+  # on first boot (preserve_hostname = false below). The flake config then
+  # pins networking.hostName declaratively in steady state.
+  networking.hostName = lib.mkDefault "";
+
+  programs.bash.completion.enable = true;
+  programs.direnv.enable = true;
+
+  # cloud-init injects the per-server SSH key from Hetzner metadata at first boot
+  services.cloud-init = {
+    enable = true;
+    settings = {
+      datasource_list = [ "Hetzner" "NoCloud" "None" ];
+      disable_root = false;
+      users = [ "root" ];
+      # No ssh_pwauth: cloud-init enforces it by rewriting /etc/ssh/sshd_config,
+      # which is a read-only Nix-store symlink, so that write fails with EROFS and
+      # marks the run errored. Password auth is set declaratively below instead.
+      # false: cloud-init sets the hostname from Hetzner metadata (the server
+      # name) on first boot. Set it to true when pinning networking.hostName.
+      preserve_hostname = false;
+      # sshd-keygen.service owns the host keys. cloud-init's ssh module runs
+      # concurrently with it on first boot, so letting it generate keys too
+      # races (ssh-keygen fails on a file that appeared meanwhile, leaving
+      # cloud-init "degraded"), and letting it delete keys could remove the
+      # ones sshd is about to load. The image never boots before the snapshot
+      # is taken, so it carries no host keys that would need deleting.
+      ssh_deletekeys = false;
+      ssh_genkeytypes = [ ];
+    };
+  };
+
+  # cloud-init oneshots run once at boot; keep `nixos-rebuild switch` from
+  # re-running them (a re-run re-evaluates first-boot state and fails the switch).
+  systemd.services.cloud-init-local.restartIfChanged = false;
+  systemd.services.cloud-init.restartIfChanged = false;
+  systemd.services.cloud-config.restartIfChanged = false;
+  systemd.services.cloud-final.restartIfChanged = false;
+
+  # nixpkgs installs the keys-to-console helper at $out/libexec/, but cloud-init
+  # >=25.x looks for it under $out/libexec/cloud-init/; symlink it where it's
+  # expected so the keys-to-console module activates instead of warning. Remove
+  # once nixpkgs fixes the install path.
+  nixpkgs.overlays = [
+    (final: prev: {
+      cloud-init = prev.cloud-init.overrideAttrs (old: {
+        postInstall = (old.postInstall or "") + ''
+          mkdir -p "$out/libexec/cloud-init"
+          ln -s ../write-ssh-key-fingerprints "$out/libexec/cloud-init/write-ssh-key-fingerprints"
+        '';
+      });
+    })
+  ];
+
+  services.openssh.enable = true;
+  services.openssh.settings.PermitRootLogin = "prohibit-password";
+  services.openssh.settings.PasswordAuthentication = false;
+
+  # Optional break-glass key, empty unless the build sets ssh_public_key_file.
+  # The normal access path is the per-server key injected by cloud-init.
+  users.users.root.openssh.authorizedKeys.keys =
+    lib.optional ("${ssh_public_key}" != "") "${ssh_public_key}";
+
+  # Play nice with Ansible for bootstrap
+  systemd.tmpfiles.rules = [
+    "L+ /usr/libexec/platform-python - - - - $${pkgs.python3}/bin/python3"
+  ];
+
+}

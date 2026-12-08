@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034,SC2154,SC2157
+
+set -o errexit
+set -o nounset
+set -o pipefail
+set -o xtrace
+
+# The trace and error messages go to stderr; merge them into stdout so they
+# show up in the build log, in order with each command's output.
+exec 2>&1
+
+export DEBIAN_FRONTEND="noninteractive"
+
+NIXOS_CONFIGURATION_FILE="$${NIXOS_CONFIGURATION_FILE:-/tmp/configuration.nix}"
+NIXOS_FLAKE_FILE="$${NIXOS_FLAKE_FILE:-/tmp/flake.nix}"
+NIXOS_NETWORKING_FILE="$${NIXOS_NETWORKING_FILE:-/tmp/networking.nix}"
+
+apt-get update
+apt-get install --yes squashfs-tools
+
+wget "https://channels.nixos.org/nixos-${nixos_version}/latest-nixos-minimal-$(uname -m)-linux.iso" --output-document nixos.iso
+
+mkdir nixos
+mount --options loop nixos.iso nixos
+
+mkdir /nix
+unsquashfs -d /nix/store nixos/nix-store.squashfs
+
+NIXOS_INSTALL="$(find /nix/store -path '*-nixos-install/bin/nixos-install' | head -n1)"
+NIX_BUILD="$(find /nix/store -path '*-nix-*/bin/nix-build' | head -n1)"
+NIXOS_GENERATE_CONFIG="$(find /nix/store -path '*-nixos-generate-config/bin/nixos-generate-config' | head -n1)"
+for bin in "$${NIXOS_INSTALL}" "$${NIX_BUILD}" "$${NIXOS_GENERATE_CONFIG}"; do
+    if [ -z "$${bin}" ]; then
+        echo "error: required installer binary not found in the unpacked nix store" >&2
+        exit 1
+    fi
+done
+PATH="$(dirname "$${NIXOS_INSTALL}"):$(dirname "$${NIX_BUILD}"):$(dirname "$${NIXOS_GENERATE_CONFIG}"):$${PATH}"
+export PATH
+
+groupadd \
+    --gid 30000 \
+    nixbld
+
+useradd \
+    --uid 30000 \
+    --home-dir /var/empty \
+    --no-create-home \
+    --shell "$(which nologin)" \
+    --gid nixbld \
+    --no-user-group \
+    --groups nixbld \
+    nixbld0
+
+wget "https://github.com/NixOS/nixpkgs/archive/${nixpkgs_ref}.zip" --output-document nixpkgs.zip
+unzip nixpkgs.zip
+mv nixpkgs-* nixpkgs
+export NIX_PATH="nixpkgs=$${HOME}/nixpkgs"
+
+# Root is the last partition so it can grow into a larger disk on first boot.
+parted --script /dev/sda -- mklabel gpt
+parted --script /dev/sda -- mkpart bios_grub 1MiB 2MiB
+parted --script /dev/sda -- mkpart ESP fat32 2MiB 512MiB
+parted --script /dev/sda -- mkpart swap linux-swap 512MiB 2560MiB
+parted --script /dev/sda -- mkpart root ext4 2560MiB 100%
+parted --script /dev/sda -- set 1 bios_grub on
+parted --script /dev/sda -- set 2 esp on
+
+mkfs.fat -F 32 -n BOOT /dev/sda2
+mkswap --label swap /dev/sda3
+mkfs.ext4 -L nixos /dev/sda4
+
+# Mounted by device path and explicit type: the /dev/disk/by-label links are
+# created by udev asynchronously and may not exist yet right after mkfs.
+mount --types ext4 /dev/sda4 /mnt
+mkdir --parents /mnt/boot
+mount --types vfat --options umask=077 /dev/sda2 /mnt/boot
+swapon /dev/sda3
+
+mkdir --parents /mnt/tmp
+export TMPDIR="/mnt/tmp"
+
+mkdir --parents /mnt/nix
+unsquashfs -d /mnt/nix/store nixos/nix-store.squashfs
+
+nixos-generate-config --root /mnt
+
+mkdir --parents /mnt/etc/nixos/modules
+
+if [ ! -f "$${NIXOS_CONFIGURATION_FILE}" ]; then
+    echo "error: NixOS configuration expected at $${NIXOS_CONFIGURATION_FILE}, but not found." >&2
+    exit 1
+fi
+
+mv "$${NIXOS_CONFIGURATION_FILE}" /mnt/etc/nixos/configuration.nix
+
+if [ ! -f "$${NIXOS_NETWORKING_FILE}" ]; then
+    echo "error: networking module expected at $${NIXOS_NETWORKING_FILE}, but not found." >&2
+    exit 1
+fi
+
+mv "$${NIXOS_NETWORKING_FILE}" /mnt/etc/nixos/modules/networking.nix
+
+if [ -f "$${NIXOS_FLAKE_FILE}" ]; then
+    mv "$${NIXOS_FLAKE_FILE}" /mnt/etc/nixos/flake.nix
+fi
+
+nixos-install --no-root-passwd --root /mnt
+
+rm --recursive --force /mnt/root/.nix-profile /mnt/root/.nix-defexpr /mnt/root/.nix-channels
+
+# The rescue system is discarded with the build server; only /mnt is snapshotted.
+# The collection also removes the installer store paths unpacked into the target
+# above, which are not part of the installed system's closure.
+nix-store --store /mnt --gc
+rm --recursive --force /mnt/tmp/* /mnt/var/log/*

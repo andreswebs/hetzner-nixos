@@ -1,0 +1,3 @@
+*.pkrvars.*
+packer_cache/
+crash.log
